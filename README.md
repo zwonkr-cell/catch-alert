@@ -122,6 +122,24 @@ schtasks /Create /TN "CatchJobAlert" /TR "D:\CatchAlert\run_catch_alert.bat" /SC
   **차단 위험은 사실상 없습니다.** 브라우저 헤더 + 실패 시 지수 백오프까지 넣었습니다.
 - ❌ 1분·5분 같은 짧은 주기는 금지(과함). GitHub Actions 도 최소 5분 간격이며, 매시 정각이 적절합니다.
 
+### 한국 IP가 필요한 이유와 무료 우회 방식 (2026-12 실측)
+
+catch.co.kr 은 **한국 밖 IP**(GitHub Actions 러너가 여기 해당)에 Cloudflare **Turnstile 사람확인**을 띄웁니다.
+실측 확인: `requests`·`curl_cffi`(브라우저 TLS 모방)·**실제 Chrome** 모두 해외 IP에서는 `403 + Cf-Mitigated: challenge`였고,
+사이트 전체(`/`, `robots.txt`, 이미지까지)가 같은 챌린지였습니다. 반면 한국 IP로 요청하면 프록시를 거친 `requests`만으로 200이 옵니다.
+→ **TLS/브라우저 우회는 무의미하고, 한국 IP로 나가는 것만이 답**입니다. (유료 프록시·유료 플랜·카드 등록 없이)
+
+그래서 실행할 때마다 무료 한국 프록시를 찾습니다(35개 피드):
+
+| 구분 | 소스 |
+|---|---|
+| 한국 전용(16곳) | GeoNode(http/socks) · ProxyScrape v4/v2(http·https·socks4·socks5) · proxifly KR · proxy-list.download(http·https·socks4·socks5) |
+| 전셰계 목록(17곳) | monosans · TheSpeedX · openproxylist · proxyspace · hideip.me · mmpx12 · vakhov · prxchk · roosterkid · clarketm · ShiftyTR · mertguvencli · MuRongPIG — **한국 IP만 추려** 마지막 수단으로 사용 |
+
+- 한국 대역 추림은 APNIC 등록자료 + AWS(`ap-northeast-2`)·GCP(`asia-northeast3`) 공식 대역으로 함(클라우드 한국 리젬 프록시가 실제로 잘 통함).
+- 한도: 실행마다 최대 3라운드로 목록을 새로 받아 다시 시도(무료 프록시는 분 단위로 죽고 살아남), 통한 프록시는 `bot_state.json` 에 남겨 다음 실행이 먼저 재사용.
+- 진단: 실행 화면에서 **Run workflow → mode: `proxy-test`** 를 고르면 수집 성공 여부만 빠르게 확인합니다(텔레그램 전송 없음).
+
 ---
 
 # 어떻게 오류/누락을 막나요 (안전장치)

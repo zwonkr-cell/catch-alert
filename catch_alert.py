@@ -15,6 +15,7 @@
     python catch_alert.py --test     # 설정 확인용 테스트 메시지 전송
     python catch_alert.py --dry-run  # 전송/저장 없이 무엇을 보낼지 미리보기
     python catch_alert.py --resend-latest N   # 최근 공고 N건을 강제로 다시 전송(디버깅)
+    python catch_alert.py --check-proxy       # 프록시 소스/수집만 점검(진단용)
 """
 
 import sys
@@ -32,6 +33,11 @@ from urllib.error import URLError, HTTPError
 
 from concurrent import futures  # 프록시 후보 병렬 탐색
 import requests  # 캐치 수집(프록시 지원)용. 텔레그램 전송은 표준 urllib 유지.
+
+try:  # socks4/socks5 프록시용 (없으면 http 프록시만 사용)
+    from curl_cffi import requests as curl_requests
+except Exception:  # pragma: no cover
+    curl_requests = None
 
 try:
     import msvcrt  # Windows 단일 인스턴스 락용
@@ -404,38 +410,113 @@ REQ_HEADERS = {
     "Referer": "https://www.catch.co.kr/",
     "Accept": "application/json, text/plain, */*",
 }
-# 무료 한국 프록시 목록. 한 곳이 죽어도 나머지로 버티도록 여러 곳을 본다.
-# (2026-10 실측 수집량: geonode 25 · proxifly 56(http/https만) · proxyscrape 11 → 합집합 약 92개.
-#  이전 2곳 조합은 27개뿐이라 한국 낮처럼 죽은 프록시가 많을 때 빈손으로 끝나는 일이 잦았다.)
-PROXY_SOURCES = [
-    # 최근 확인 순 한국 목록
-    "https://proxylist.geonode.com/api/proxy-list?country=KR&protocols=http%2Chttps"
-    "&limit=100&page=1&sort_by=lastChecked&sort_type=desc",
-    # 국가별로 갈라 매시 갱신되는 목록 — 한국 http/https 가 가장 많이 나온다
-    "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/KR/data.txt",
-    # proxyscrape 신 API · 구 API(폴백)
-    "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies"
-    "&country=kr&protocol=http&proxy_format=ipport&format=text",
-    "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=kr",
+# 무료 한국 프록시 소스. 한 곳이 죽어도 나머지로 버티도록 여러 곳을 본다.
+# 2026-12 확장: 4곳 → 13곳(한국 전용 피드) + 17곳(전세계 피드, KR 대역만 추림).
+#   기존(4곳) 합집합이 보통 48~56개였고, 그중 살아있는 게 0인 시간대가 하루에도 여러 번 있었다
+#   (2026-12-08~10 실측: 실행 60회 중 수집 성공 9회 = 17%). 후보를 약 3배로 늘리고
+#   socks4/socks5(proxifly 한국 목록은 절반 이상이 socks)까지 쓰도록 바꾼다.
+#  항목 형식: (이름, URL, 종류, 기본 프로토콜)
+#   종류 "geonode" = JSON API(data[].ip/port/protocols), "text" = 한 줄에 ip:port
+PROXY_FEEDS = [
+    # ── 한국 전용 피드 ──
+    ("geonode-http",
+     "https://proxylist.geonode.com/api/proxy-list?country=KR&protocols=http%2Chttps"
+     "&limit=100&page=1&sort_by=lastChecked&sort_type=desc", "geonode", "http"),
+    ("geonode-socks",
+     "https://proxylist.geonode.com/api/proxy-list?country=KR&protocols=socks4%2Csocks5"
+     "&limit=100&page=1&sort_by=lastChecked&sort_type=desc", "geonode", "socks5"),
+    ("proxifly-kr",
+     "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/KR/data.txt",
+     "text", "http"),
+    ("proxyscrape4-http",
+     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=kr"
+     "&protocol=http&proxy_format=protocolipport&format=text", "text", "http"),
+    ("proxyscrape4-https",
+     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=kr"
+     "&protocol=https&proxy_format=protocolipport&format=text", "text", "http"),
+    ("proxyscrape4-socks4",
+     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=kr"
+     "&protocol=socks4&proxy_format=protocolipport&format=text", "text", "socks4"),
+    ("proxyscrape4-socks5",
+     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&country=kr"
+     "&protocol=socks5&proxy_format=protocolipport&format=text", "text", "socks5"),
+    ("proxyscrape2-http",
+     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=10000&country=kr",
+     "text", "http"),
+    ("proxyscrape2-socks4",
+     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=10000&country=kr",
+     "text", "socks4"),
+    ("proxyscrape2-socks5",
+     "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=10000&country=kr",
+     "text", "socks5"),
+    ("proxy-list.download-http",
+     "https://www.proxy-list.download/api/v1/get?type=http&country=KR", "text", "http"),
+    ("proxy-list.download-https",
+     "https://www.proxy-list.download/api/v1/get?type=https&country=KR", "text", "http"),
+    ("proxy-list.download-socks4",
+     "https://www.proxy-list.download/api/v1/get?type=socks4&country=KR", "text", "socks4"),
+    ("proxy-list.download-socks5",
+     "https://www.proxy-list.download/api/v1/get?type=socks5&country=KR", "text", "socks5"),
 ]
-MAX_PROXY_TRIES = 120     # 병렬로 재니 후보를 넉넉히 본다
-PROXY_TIMEOUT = 6
-PROXY_WORKERS = 16        # 동시에 찔러 보는 수
-PROXY_DEADLINE = 75       # 탐색 전체 제한(초)
 
-# "http://1.2.3.4:8080" · "1.2.3.4:8080" · "1.2.3.4:8080:KR:..." 를 모두 받는다.
-_IPPORT_RE = re.compile(r"^(?:(\w+)://)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})")
+# 전세계 목록(국가 구분 없음) → APNIC 등록대역으로 한국 IP만 추려 마지막 수단으로 쓴다.
+# 6817개 중 한국은 28개 수준(2026-12 실측)이라 1차 피드가 빈손일 때만 쓴다.
+TIER2_FEEDS = [
+    ("monosans-http", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt", "text", "http"),
+    ("monosans-socks4", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt", "text", "socks4"),
+    ("monosans-socks5", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt", "text", "socks5"),
+    ("thespeedx-http", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt", "text", "http"),
+    ("thespeedx-socks4", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt", "text", "socks4"),
+    ("thespeedx-socks5", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt", "text", "socks5"),
+    ("openproxylist-http", "https://openproxylist.xyz/http.txt", "text", "http"),
+    ("proxyspace-http", "https://proxyspace.pro/http.txt", "text", "http"),
+    ("hideip-http", "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt", "text", "http"),
+    ("hideip-socks5", "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt", "text", "socks5"),
+    ("mmpx12-http", "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt", "text", "http"),
+    ("vakhov-http", "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt", "text", "http"),
+    ("vakhov-socks5", "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt", "text", "socks5"),
+    ("prxchk-http", "https://raw.githubusercontent.com/prxchk/proxy-list/main/http.txt", "text", "http"),
+    ("prxchk-socks5", "https://raw.githubusercontent.com/prxchk/proxy-list/main/socks5.txt", "text", "socks5"),
+    ("roosterkid-https", "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt", "text", "http"),
+    ("openproxylist-socks5", "https://api.openproxylist.xyz/socks5.txt", "text", "socks5"),
+    ("clarketm-http", "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt", "text", "http"),
+    ("shiftytr-http", "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/proxy-list.txt", "text", "http"),
+    ("mertguvencli-http", "https://raw.githubusercontent.com/mertguvencli/http-proxy-list/main/proxy-list/data.txt", "text", "http"),
+    ("murongpig-http", "https://raw.githubusercontent.com/MuRongPIG/Proxy-Master/main/http.txt", "text", "http"),
+]
+APNIC_STATS_URL = "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest"
+# APNIC 등록대역은 클라우드(오라클·GCP 등)의 한국 리전 대역을 놓친다.
+# 클라우드에서 돌리는 공개 프록시가 실제로 잘 통했으므로(오라클 춘천·GCP 서울 등) 공식 대역을 더한다.
+AWS_IP_RANGES_URL = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+GCP_IP_RANGES_URL = "https://www.gstatic.com/ipranges/cloud.json"
+KR_CLOUD_REGIONS = ("ap-northeast-2", "asia-northeast3")
+
+MAX_PROXY_TRIES = 600     # 후보를 넉넉히 본다(병렬이라 늘려도 시간은 워커 수가 결정)
+PROXY_TIMEOUT = 8         # 무료 프록시는 느리다 — 6초는 정상 프록시도 놓쳤다
+PROXY_WORKERS = 64        # 동시에 찔러 보는 수(네트워크 대기라 스레드로 충분)
+PROXY_DEADLINE = 45       # 한 라운드 탐색 제한(초)
+PROXY_ROUNDS = 3          # 목록을 새로 받아 다시 찔러 보는 횟수(무료 프록시는 분 단위로 살아난다)
+PROXY_ROUND_SLEEP = 4
+
+# "http://1.2.3.4:8080" · "1.2.3.4:8080" · "socks5://1.2.3.4:1080" 를 모두 받는다.
+_IPPORT_RE = re.compile(r"^(?:(http|https|socks4|socks5)://)?(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})")
+
+_HTTP_PROTOS = ("http",)
+_SOCKS_PROTOS = ("socks4", "socks5")
 
 
-def _parse_proxy_line(ln):
-    """프록시 한 줄에서 ip:port 를 뽑는다. socks 는 requests 의 http 프록시로
-       쓸 수 없으므로 버린다(proxifly 한국 목록은 절반 이상이 socks5 다)."""
+def _parse_proxy_line(ln, default_proto="http"):
+    """프록시 한 줄에서 (프로토콜, ip:port) 를 뽑는다.
+       앞에 scheme 이 없으면 피드가 알려준 기본 프로토콜을 쓴다. """
     m = _IPPORT_RE.match(ln.strip())
     if not m:
         return None
-    if m.group(1) and m.group(1).lower() not in ("http", "https"):
+    proto = (m.group(1) or default_proto).lower()
+    if proto == "https":
+        proto = "http"           # HTTPS 프록시도 requests 로는 http:// 로 붙는다
+    if proto not in ("http", "socks4", "socks5"):
         return None
-    return "%s:%s" % (m.group(2), m.group(3))
+    return "%s:%s" % (m.group(2), m.group(3)), proto
 
 
 def _small_test_url(cfg):
@@ -447,68 +528,203 @@ def _small_test_url(cfg):
                              parse.urlencode(qs), parts.fragment))
 
 
-def get_kr_proxy_candidates():
-    cands = []
-    for url in PROXY_SOURCES:
-        try:
-            r = requests.get(url, timeout=12)
-            if "geonode" in url:
-                for p in r.json().get("data", []):
-                    cands.append(f"{p['ip']}:{p['port']}")
-            else:
-                for ln in r.text.splitlines():
-                    one = _parse_proxy_line(ln)
-                    if one:
-                        cands.append(one)
-        except Exception as e:
-            log.warning("프록시 목록 수집 실패(%s): %s", url[:45], e)
-    uniq = list(dict.fromkeys(cands))  # 순서 유지 dedupe
-    log.info("프록시 후보 %d개 수집(소스 %d곳)", len(uniq), len(PROXY_SOURCES))
-    return uniq
-
-
-def _proxy_dict(p):
-    return {"http": f"http://{p}", "https": f"http://{p}"}
-
-
-def _probe_proxy(p, test_url):
-    """이 프록시로 캐치가 실제로 열리는지 한 번 찔러 본다."""
+def _load_feed(url, kind, default_proto, timeout=12):
+    """피드 하나에서 (ip:port, proto) 목록을 뽑는다. 실패하면 빈 목록."""
+    out = []
     try:
-        r = requests.get(test_url, headers=REQ_HEADERS, proxies=_proxy_dict(p),
-                         timeout=PROXY_TIMEOUT)
+        r = requests.get(url, timeout=timeout,
+                         headers={"User-Agent": BROWSER_UA})
+        if kind == "geonode":
+            for p in (r.json() or {}).get("data", []) or []:
+                protos = [x.lower() for x in (p.get("protocols") or [])]
+                proto = next((x for x in protos if x in ("http", "https", "socks4", "socks5")),
+                             default_proto)
+                if proto == "https":
+                    proto = "http"
+                out.append((f"{p['ip']}:{p['port']}", proto))
+        else:
+            for ln in r.text.splitlines():
+                one = _parse_proxy_line(ln, default_proto)
+                if one:
+                    out.append(one)
+    except Exception as e:
+        log.warning("프록시 목록 수집 실패(%s): %s", url[:48], e)
+    return out
+
+
+def _kr_ranges():
+    """APNIC 등록자료에서 한국(KR) IPv4 대역을 뽑는다(전세계 목록 필터용). 1회만 받는다."""
+    global _KR_RANGES
+    try:
+        return _KR_RANGES
+    except NameError:
+        pass
+    _KR_RANGES = []
+    try:
+        import ipaddress, bisect  # noqa: F401  (bisect 는 _is_kr 에서 사용)
+        r = requests.get(APNIC_STATS_URL, timeout=25, headers={"User-Agent": BROWSER_UA})
+        for ln in r.text.splitlines():
+            if ln.startswith("#"):
+                continue
+            p = ln.strip().split("|")
+            if len(p) > 6 and p[1] == "KR" and p[2] == "ipv4":
+                try:
+                    prefix = 32 - (int(p[4]).bit_length() - 1)
+                    net = ipaddress.ip_network(f"{p[3]}/{prefix}", strict=False)
+                except Exception:
+                    continue
+                _KR_RANGES.append((int(net.network_address), int(net.broadcast_address)))
+        for u, key, val in ((AWS_IP_RANGES_URL, "region", "ap-northeast-2"),
+                            (GCP_IP_RANGES_URL, "scope", "asia-northeast3")):
+            try:
+                j = requests.get(u, timeout=20, headers={"User-Agent": BROWSER_UA}).json()
+                for pref in (j.get("prefixes") or []):
+                    if pref.get(key) != val:
+                        continue
+                    cidr = pref.get("ipv4Prefix") or pref.get("ip_prefix")
+                    if not cidr:
+                        continue
+                    net = ipaddress.ip_network(cidr, strict=False)
+                    _KR_RANGES.append((int(net.network_address), int(net.broadcast_address)))
+            except Exception as e:
+                log.warning("클라우드 대역 로드 실패(%s): %s", u.split("/")[2], e)
+        # 겹치는 대역(중첩)을 합쳐 이진탐색이 정확히 동작하도록 만든다
+        _KR_RANGES.sort()
+        merged = []
+        for lo, hi in _KR_RANGES:
+            if merged and lo <= merged[-1][1] + 1:
+                if hi > merged[-1][1]:
+                    merged[-1] = (merged[-1][0], hi)
+            else:
+                merged.append((lo, hi))
+        _KR_RANGES = merged
+        log.info("한국 대역 %d개 로드(APNIC + AWS/GCP 한국 리전)", len(_KR_RANGES))
+    except Exception as e:
+        log.warning("APNIC 대역 로드 실패(전세계 목록 필터 생략): %s", e)
+    return _KR_RANGES
+
+
+def _is_kr_ip(ip):
+    import ipaddress, bisect
+    ranges = _kr_ranges()
+    if not ranges:
+        return False
+    try:
+        v = int(ipaddress.ip_address(ip))
+    except Exception:
+        return False
+    starts = [r[0] for r in ranges]
+    i = bisect.bisect_right(starts, v) - 1
+    return i >= 0 and ranges[i][0] <= v <= ranges[i][1]
+
+
+def get_kr_proxy_candidates(tier2=False, skip=None):
+    """한국 프록시 후보 [(ip:port, proto)] 를 모은다. tier2 면 전세계 목록도 한국 IP만 추려 합친다."""
+    seen = set()
+    out = []
+
+    def push(items):
+        for hp, proto in items:
+            key = (hp, proto)
+            if key in seen:
+                continue
+            if skip and hp == skip:
+                continue
+            seen.add(key)
+            out.append((hp, proto))
+
+    feeds = PROXY_FEEDS + (TIER2_FEEDS if tier2 else [])
+    tier2_names = {f[0] for f in TIER2_FEEDS} if tier2 else set()
+    # 피드가 35곳이라 하나씩 받으면 느린 피드(응답 지연)가 전체를 끌고 간다 → 병렬 수집
+    results = {}
+    ex = futures.ThreadPoolExecutor(max_workers=8)
+    try:
+        jobs = {ex.submit(_load_feed, url, kind, dproto): (name, dproto)
+                for name, url, kind, dproto in feeds}
+        for fut in futures.as_completed(jobs, timeout=45):
+            name, dproto = jobs[fut]
+            try:
+                results[name] = fut.result()
+            except Exception:
+                results[name] = []
+    except futures.TimeoutError:
+        log.warning("프록시 피드 일부가 제한 시간 안에 오지 않았습니다")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+    for name, url, kind, dproto in feeds:
+        items = results.get(name) or []
+        if name in tier2_names:
+            items = [(hp, pr) for hp, pr in items if _is_kr_ip(hp.split(":")[0])]
+        if items:
+            log.info("  프록시 피드 %-24s %3d개", name, len(items))
+        push(items)
+    n_http = sum(1 for _, pr in out if pr in _HTTP_PROTOS)
+    log.info("프록시 후보 %d개(HTTP %d · SOCKS %d, 피드 %d곳%s)",
+             len(out), n_http, len(out) - n_http, len(feeds),
+             " · 전세계필터" if tier2 else "")
+    return out[:MAX_PROXY_TRIES]
+
+
+def _probe_proxy(hp, proto, test_url, timeout=None):
+    """이 프록시로 캐치가 실제로 열리는지 한 번 찔러 본다. 통하면 (ip:port, proto)."""
+    timeout = timeout or PROXY_TIMEOUT
+    try:
+        if proto in _SOCKS_PROTOS:
+            if curl_requests is None:
+                return None
+            r = curl_requests.get(test_url, headers=REQ_HEADERS,
+                                  proxy=f"{proto}://{hp}", timeout=timeout,
+                                  impersonate="chrome")
+        else:
+            r = requests.get(test_url, headers=REQ_HEADERS,
+                             proxies={"http": f"http://{hp}", "https": f"http://{hp}"},
+                             timeout=timeout)
         if r.status_code == 200 and "recruitData" in r.text:
-            return p
+            return (hp, proto)
     except Exception:
         pass
     return None
 
 
-def _find_working_proxy(cands, test_url):
+def _find_working_proxy(cands, test_url, deadline=None):
     """후보를 한꺼번에 찔러 먼저 열리는 것을 쓴다.
-       하나씩 순서대로 8초를 기다리면 40개에 최대 5분이라, 죽은 프록시가 많은
-       한국 낮 시간대에는 시간만 쓰고 빈손으로 끝나는 일이 잦았다."""
+       하나씩 순서대로 기다리면 수십 개에 수백 초라, 병렬로 돌리고 먼저 통하는 것을 쓴다."""
     if not cands:
         return None
+    deadline = deadline or PROXY_DEADLINE
     ex = futures.ThreadPoolExecutor(max_workers=PROXY_WORKERS)
     try:
-        jobs = [ex.submit(_probe_proxy, p, test_url) for p in cands]
+        jobs = [ex.submit(_probe_proxy, hp, pr, test_url) for hp, pr in cands]
         try:
-            for fut in futures.as_completed(jobs, timeout=PROXY_DEADLINE):
+            for fut in futures.as_completed(jobs, timeout=deadline):
                 got = fut.result()
                 if got:
                     return got
         except futures.TimeoutError:
-            log.warning("프록시 탐색 %d초 안에 통하는 것을 못 찾았습니다", PROXY_DEADLINE)
+            log.warning("프록시 탐색 %d초 안에 통하는 것을 못 찾았습니다", deadline)
     finally:
         ex.shutdown(wait=False, cancel_futures=True)
     return None
 
 
-LAST_TRANSPORT = "direct"   # 이번 실행의 연결 방식 ("direct" | "proxy:IP")
+LAST_TRANSPORT = "direct"   # 이번 실행의 연결 방식 ("direct" | "proxy:http:IP:PORT")
+
+
+def _remember_proxy(state, hp, proto):
+    """통한 프록시를 최근 목록에 남긴다(다음 실행이 목록 받기 전에 바로 재사용)."""
+    if state is None:
+        return
+    good = [e for e in (state.get("good_proxies") or [])
+            if isinstance(e, dict) and e.get("hp") and not (e.get("hp") == hp and e.get("proto") == proto)]
+    good.insert(0, {"hp": hp, "proto": proto, "at": _now_iso()})
+    state["good_proxies"] = good[:10]
+    state["last_proxy"] = hp
+    state["last_proxy_proto"] = proto
+    state["last_proxy_at"] = _now_iso()
 
 
 def resolve_transport(cfg, state=None):
-    """반환: proxies dict(프록시 사용) 또는 None(직접 연결). 둘 다 불가하면 예외."""
+    """반환: (ip:port, proto) — 프록시 사용. 직접 연결이면 None. 둘 다 불가하면 예외."""
     global LAST_TRANSPORT
     test_url = _small_test_url(cfg)
     # 1) 직접 연결 (로컬 한국 IP 는 이걸로 끝)
@@ -521,26 +737,38 @@ def resolve_transport(cfg, state=None):
         log.warning("직접 연결 status=%s → 한국 프록시 탐색", r.status_code)
     except Exception as e:
         log.warning("직접 연결 실패(%s) → 한국 프록시 탐색", e)
-    # 2) 지난 실행에서 통하던 프록시부터 — 무료 프록시도 몇 시간은 살아 있다.
-    #    목록을 새로 받아 수십 개를 찌르는 것보다 훨씬 빠르고, 낮에 특히 효과가 크다.
+
+    # 2) 최근에 통했던 프록시부터 — 무료 프록시도 몇 시간은 살아 있다.
+    cached = []
+    for e in ((state or {}).get("good_proxies") or []):
+        if isinstance(e, dict) and e.get("hp"):
+            cached.append((e["hp"], e.get("proto") or "http"))
     last = (state or {}).get("last_proxy")
-    if last and _probe_proxy(last, test_url):
-        log.info("직전 프록시 재사용: %s", last)
-        LAST_TRANSPORT = f"proxy:{last}"
-        return _proxy_dict(last)
-    # 3) 목록에서 새로 탐색(병렬)
-    cands = [c for c in get_kr_proxy_candidates() if c != last][:MAX_PROXY_TRIES]
-    log.info("한국 프록시 후보 %d개를 %d개씩 동시에 탐색...", len(cands), PROXY_WORKERS)
-    found = _find_working_proxy(cands, test_url)
-    if found:
-        log.info("프록시 사용: %s", found)
-        LAST_TRANSPORT = f"proxy:{found}"
-        if state is not None:
-            state["last_proxy"] = found
-            state["last_proxy_at"] = _now_iso()
-        return _proxy_dict(found)
-    if state is not None:
-        state.pop("last_proxy", None)
+    if last:
+        cached.insert(0, (last, (state or {}).get("last_proxy_proto") or "http"))
+    if cached:
+        got = _find_working_proxy(list(dict.fromkeys(cached))[:12], test_url, deadline=25)
+        if got:
+            log.info("직전 프록시 재사용: %s:%s", got[1], got[0])
+            LAST_TRANSPORT = f"proxy:{got[1]}:{got[0]}"
+            _remember_proxy(state, *got)
+            return got
+
+    # 3) 목록에서 새로 탐색 — 무료 프록시는 분 단위로 죽고 살아나므로 여러 라운드 돌린다.
+    for rnd in range(1, PROXY_ROUNDS + 1):
+        log.info("프록시 탐색 %d/%d 라운드", rnd, PROXY_ROUNDS)
+        cands = get_kr_proxy_candidates(tier2=(rnd == PROXY_ROUNDS), skip=last)
+        if cands:
+            log.info("한국 프록시 후보 %d개를 %d개씩 동시에 탐색(타임아웃 %ds)...",
+                     len(cands), PROXY_WORKERS, PROXY_TIMEOUT)
+        found = _find_working_proxy(cands, test_url)
+        if found:
+            log.info("프록시 사용: %s:%s", found[1], found[0])
+            LAST_TRANSPORT = f"proxy:{found[1]}:{found[0]}"
+            _remember_proxy(state, *found)
+            return found
+        if rnd < PROXY_ROUNDS:
+            time.sleep(PROXY_ROUND_SLEEP)
     raise RuntimeError("작동하는 한국 프록시를 찾지 못했습니다(캐치 접근 불가).")
 
 
@@ -556,12 +784,25 @@ def handle_transport(cfg, state):
     state["transport"] = cur
 
 
-def http_get_json(url, timeout, proxies=None, tries=3):
+def http_get_json(url, timeout, transport=None, tries=3):
     last_err = None
-    to = timeout if proxies is None else PROXY_TIMEOUT
+    to = timeout if transport is None else max(PROXY_TIMEOUT, 12)
     for attempt in range(1, tries + 1):
         try:
-            r = requests.get(url, headers=REQ_HEADERS, proxies=proxies, timeout=to)
+            if transport is None:
+                r = requests.get(url, headers=REQ_HEADERS, timeout=to)
+            else:
+                hp, proto = transport
+                if proto in _SOCKS_PROTOS:
+                    if curl_requests is None:
+                        raise RuntimeError("curl_cffi 가 없어 socks 프록시를 쓸 수 없습니다")
+                    r = curl_requests.get(url, headers=REQ_HEADERS,
+                                          proxy=f"{proto}://{hp}", timeout=to,
+                                          impersonate="chrome")
+                else:
+                    r = requests.get(url, headers=REQ_HEADERS,
+                                     proxies={"http": f"http://{hp}", "https": f"http://{hp}"},
+                                     timeout=to)
             if r.status_code == 200:
                 # BOM 방어
                 return json.loads(r.content.decode("utf-8-sig", errors="replace"))
@@ -572,6 +813,10 @@ def http_get_json(url, timeout, proxies=None, tries=3):
         except (requests.RequestException, json.JSONDecodeError) as e:
             last_err = e
             log.warning("캐치 API 네트워크/파싱 오류(%s), %d/%d 재시도", e, attempt, tries)
+        except Exception as e:
+            # curl_cffi 오류 등
+            last_err = e
+            log.warning("캐치 API 수집 오류(%s), %d/%d 재시도", e, attempt, tries)
         if attempt < tries:
             time.sleep(2 ** attempt)   # 2s, 4s
     raise last_err or RuntimeError("캐치 수집 실패")
@@ -583,7 +828,7 @@ def fetch_all(cfg, state=None):
     조절해 전체 공고를 수집. intTotalRecordCount 를 맹신하지 않고, 덜 찬(또는 빈)
     페이지가 나오면 멈춘다는 규칙으로 견고하게 페이징.
     """
-    transport = resolve_transport(cfg, state)   # None(직접) 또는 proxies dict
+    transport = resolve_transport(cfg, state)   # None(직접) 또는 (ip:port, proto)
 
     parts = parse.urlsplit(cfg["api_url"])
     qs = dict(parse.parse_qsl(parts.query, keep_blank_values=True))
@@ -595,7 +840,7 @@ def fetch_all(cfg, state=None):
         qs["curpage"] = str(page)
         url = parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
                                 parse.urlencode(qs), parts.fragment))
-        data = http_get_json(url, cfg["request_timeout"], proxies=transport)
+        data = http_get_json(url, cfg["request_timeout"], transport=transport)
         batch = data.get("recruitData", []) or []
         if total is None:
             try:
@@ -956,10 +1201,35 @@ def resend_latest(cfg, n):
     log.info("강제 재전송 완료: %d건", min(n, len(valid)))
 
 
+def check_proxy(cfg, state):
+    """진단용: 프록시 소스·탐색·실제 수집까지만 확인한다(텔레그램 전송/상태저장 없음).
+       반환 0=정상, 1=프록시 확보 또는 수집 실패."""
+    t0 = time.time()
+    try:
+        tr = resolve_transport(cfg, state)
+    except Exception as e:
+        log.error("프록시 확보 실패: %s", e)
+        print("PROXY_CHECK: FAIL (%s) %.1fs" % (e, time.time() - t0))
+        return 1
+    log.info("연결 방식: %s", LAST_TRANSPORT)
+    try:
+        items, total = fetch_all(cfg, state)
+    except Exception as e:
+        log.error("수집 확인 실패: %s", e)
+        print("PROXY_CHECK: FAIL (수집 %s) %.1fs" % (e, time.time() - t0))
+        return 1
+    log.info("수집 확인: %d건 (총 %d건 보고됨)", len(items), total)
+    print("PROXY_CHECK: OK transport=%s items=%d total=%d %.1fs"
+          % (LAST_TRANSPORT, len(items), total, time.time() - t0))
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="설정 확인용 테스트 메시지 전송")
     ap.add_argument("--dry-run", action="store_true", help="전송/저장 없이 미리보기")
+    ap.add_argument("--check-proxy", action="store_true",
+                    help="프록시 소스·탐색·수집만 확인(전송/저장 없음, 진단용)")
     ap.add_argument("--resend-latest", type=int, metavar="N", default=0,
                     help="최근 N건 강제 재전송(디버깅)")
     args = ap.parse_args()
@@ -975,7 +1245,9 @@ def main():
     state = load_bot_state()
 
     try:
-        if args.test:
+        if args.check_proxy:
+            sys.exit(check_proxy(cfg, state))
+        elif args.test:
             send_test(cfg)
         elif args.resend_latest > 0:
             resend_latest(cfg, args.resend_latest)
