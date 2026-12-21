@@ -1,15 +1,15 @@
 {
-  "last_activity_at": "2026-12-21 12:02:11",
+  "last_activity_at": "2026-12-21 16:41:19",
   "last_error_sig": "requests.exceptions.ProxyError: HTTPSConnectionPool(host='www.catch.co.kr', port=443): Max retries exceeded with url: /a",
   "last_error_at": "2026-07-20 21:13:33",
   "consec_err": {},
   "transport": "proxy:socks4:121.139.218.165:43295",
-  "last_proxy_at": "2026-12-21 12:37:44",
+  "last_proxy_at": "2026-12-21 16:40:52",
   "good_proxies": [
     {
       "hp": "121.139.218.165:43295",
       "proto": "socks4",
-      "at": "2026-12-21 12:37:44"
+      "at": "2026-12-21 16:40:52"
     },
     {
       "hp": "183.106.215.208:1080",
